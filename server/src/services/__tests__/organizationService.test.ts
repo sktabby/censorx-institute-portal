@@ -5,12 +5,14 @@ process.env.CLIENT_ORIGINS = "http://localhost:5173";
 process.env.GOOGLE_APPLICATION_CREDENTIALS = "/tmp/fake-service-account.json";
 
 const createUser = vi.fn();
+const getUserByEmail = vi.fn();
 const deleteDoc = vi.fn().mockResolvedValue(undefined);
 
+// No deleteUser here on purpose: the portal must never delete a Firebase Auth user.
 vi.mock("../../config/firebaseAdmin", () => ({
   adminAuth: {
     createUser,
-    deleteUser: vi.fn(),
+    getUserByEmail,
   },
 }));
 
@@ -19,6 +21,7 @@ vi.mock("../../repositories/firestoreRepository", () => ({
     collection: vi.fn(() => ({
       doc: vi.fn(() => ({
         delete: deleteDoc,
+        get: vi.fn(async () => ({ exists: false, data: () => undefined })),
       })),
     })),
   },
@@ -52,6 +55,8 @@ describe("organizationService.createOrganization", () => {
     const duplicateEmailError = Object.assign(new Error("email already exists"), {
       code: "auth/email-already-exists",
     });
+    // The email already has a Firebase Auth login that the portal did not create.
+    getUserByEmail.mockResolvedValueOnce({ uid: "someone-else" });
     createUser.mockRejectedValueOnce(duplicateEmailError);
 
     const { ApiError } = await import("../../middleware/errorHandler");
@@ -77,5 +82,6 @@ describe("organizationService.createOrganization", () => {
       status: 409,
       code: "SCHOOL_ADMIN_EMAIL_EXISTS",
     });
+    expect(createUser).not.toHaveBeenCalled();
   });
 });

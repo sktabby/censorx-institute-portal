@@ -36,6 +36,8 @@ const firestoreMock = vi.hoisted(() => {
     return {
       where: (field: string, _op: string, value: unknown) => makeQuery(collectionName, [...filters, [field, value]]),
       limit: () => makeQuery(collectionName, filters),
+      // Pages are never full in these tests (< 500 docs), so a cursor is never followed.
+      startAfter: () => makeQuery(collectionName, filters),
       get: async () => {
         const docs = Array.from(getStore(collectionName).entries())
           .filter(([, data]) => filters.every(([field, value]) => data[field] === value))
@@ -49,6 +51,7 @@ const firestoreMock = vi.hoisted(() => {
     collection: vi.fn((name: string) => ({
       doc: (id: string) => makeDocRef(name, id),
       where: (f: string, o: string, v: unknown) => makeQuery(name).where(f, o, v),
+      limit: () => makeQuery(name),
       get: () => makeQuery(name).get(),
     })),
     batch: vi.fn(() => {
@@ -67,6 +70,17 @@ const firestoreMock = vi.hoisted(() => {
           }),
         commit: async () => ops.forEach((op) => op()),
       };
+    }),
+    // Entitlements are read and updated in transactions (entitlementSync).
+    runTransaction: vi.fn(async (fn: (tx: any) => Promise<unknown>) => {
+      const batch = db.batch();
+      const result = await fn({
+        get: (ref: any) => ref.get(),
+        update: (ref: any, data: StoredDoc) => batch.update(ref, data),
+        set: (ref: any, data: StoredDoc, options?: { merge?: boolean }) => batch.set(ref, data, options),
+      });
+      await batch.commit();
+      return result;
     }),
   };
 
@@ -151,8 +165,10 @@ function seedExpiredSchool() {
     batchName: "batch-b",
     status: "REVOKED",
   });
+  // As the app writes it at redeem: it always names the licence it came from.
   firestoreMock.seed("userOrganizationEntitlements", "student-1", {
     uid: "student-1",
+    licenseId: "lic-student",
     status: "EXPIRED",
     subscriptionId: "sub-old",
   });

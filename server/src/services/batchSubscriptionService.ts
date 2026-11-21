@@ -13,6 +13,7 @@ import {
 import { writeAuditLog } from "../repositories/auditLogRepository";
 import { ApiError } from "../middleware/errorHandler";
 import { restoreCoverage } from "./coverageRenewalService";
+import { endAccessPatch, updateEntitlements } from "./entitlementSync";
 import {
   batchLabelOf,
   buildClassRecord,
@@ -560,6 +561,38 @@ export async function renewBatch(
 }
 
 /**
+ * Ends app access for the students of ONE batch: their single entitlement goes EXPIRED, but only
+ * when it points at a licence of this batch (a student whose entitlement belongs to another batch
+ * keeps it). Used by pause and cancel; resume and renew give access back through restoreCoverage.
+ */
+async function endBatchEntitlements(organizationId: string, subscriptionId: string, now: Timestamp) {
+  const licensesSnap = await db
+    .collection(Collections.organizationLicenses)
+    .where("organizationId", "==", organizationId)
+    .where("subscriptionId", "==", subscriptionId)
+    .get();
+  const batchLicenseIds = new Set(licensesSnap.docs.map((doc) => doc.id));
+  const students = Array.from(
+    new Set(
+      licensesSnap.docs
+        .map((doc) => doc.data() as { studentUid?: string | null; status?: string })
+        .filter((license) => license.studentUid && license.status === "ACTIVE")
+        .map((license) => license.studentUid as string)
+    )
+  );
+  const { updated } = await updateEntitlements(
+    students.map((studentUid) => ({
+      studentUid,
+      licenseIds: batchLicenseIds,
+      patch: endAccessPatch("EXPIRED", now),
+      onlyIfStatus: ["ACTIVE"],
+    })),
+    now
+  );
+  return { students, studentsAffected: updated };
+}
+
+/**
  * Cancels ONE batch. Access for its classes stops immediately (a deliberate product decision,
  * see organizationRepository); other batches are untouched. The school only becomes EXPIRED
  * if no live batch remains.
@@ -578,11 +611,14 @@ export async function cancelBatch(organizationId: string, subscriptionId: string
     throw new ApiError(409, "BATCH_ALREADY_RENEWED", "This period was renewed; cancel the batch's latest period instead.");
   }
 
+  const now = Timestamp.now();
   await db.collection(Collections.organizationSubscriptions).doc(subscriptionId).update({
     status: "CANCELLED",
-    cancelledAt: Timestamp.now(),
+    cancelledAt: now,
     updatedAt: serverTimestamp(),
   });
+  // Access stops now in the app too, not only in the portal's own view.
+  const { studentsAffected } = await endBatchEntitlements(organizationId, subscriptionId, now);
 
   await recomputeOrganizationAggregates(organizationId, actorUid);
 
@@ -593,10 +629,10 @@ export async function cancelBatch(organizationId: string, subscriptionId: string
     organizationId,
     targetType: "subscription",
     targetId: subscriptionId,
-    metadata: { batchLabel: batchLabelOf(subscription) },
+    metadata: { batchLabel: batchLabelOf(subscription), studentsAffected },
   });
 
-  return { cancelled: true, alreadyCancelled: false };
+  return { cancelled: true, alreadyCancelled: false, studentsAffected };
 }
 
 /**
@@ -625,33 +661,7 @@ export async function pauseBatch(organizationId: string, subscriptionId: string,
     updatedAt: serverTimestamp(),
   });
 
-  // Students of this batch: their single entitlement goes EXPIRED only when it points at a
-  // licence of this batch (a student whose entitlement belongs to another batch keeps it).
-  const licensesSnap = await db
-    .collection(Collections.organizationLicenses)
-    .where("organizationId", "==", organizationId)
-    .where("subscriptionId", "==", subscriptionId)
-    .get();
-  const batchLicenseIds = new Set(licensesSnap.docs.map((doc) => doc.id));
-  const students = Array.from(
-    new Set(
-      licensesSnap.docs
-        .map((doc) => doc.data() as { studentUid?: string | null; status?: string })
-        .filter((license) => license.studentUid && license.status === "ACTIVE")
-        .map((license) => license.studentUid as string)
-    )
-  );
-
-  let studentsAffected = 0;
-  for (const studentUid of students) {
-    const ref = db.collection(Collections.userOrganizationEntitlements).doc(studentUid);
-    const snap = await ref.get();
-    if (!snap.exists) continue;
-    const entitlement = snap.data() as { licenseId?: string; status?: string };
-    if (!entitlement.licenseId || !batchLicenseIds.has(entitlement.licenseId) || entitlement.status !== "ACTIVE") continue;
-    await ref.set({ status: "EXPIRED", serverCheckedAt: now, updatedAt: now }, { merge: true });
-    studentsAffected++;
-  }
+  const { students, studentsAffected } = await endBatchEntitlements(organizationId, subscriptionId, now);
 
   await recomputeOrganizationAggregates(organizationId, actorUid);
 

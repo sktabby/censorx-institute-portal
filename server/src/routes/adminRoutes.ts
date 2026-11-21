@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { requireFirebaseAuth } from "../middleware/requireFirebaseAuth";
 import { requirePortalUser, requireSuperAdmin } from "../middleware/requirePortalUser";
-import { adminRateLimiter } from "../middleware/rateLimiters";
+import { adminRateLimiter, codeGenerationRateLimiter } from "../middleware/rateLimiters";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { validateBody, validateParams, validateQuery } from "../middleware/validate";
 import {
@@ -21,6 +21,8 @@ import {
   createBatchSchema,
   createOrganizationSchema,
   deleteBatchSchema,
+  deleteLicenseSchema,
+  deleteOrganizationSchema,
   orgIdParamSchema,
   licenseIdParamSchema,
   organizationListQuerySchema,
@@ -44,8 +46,13 @@ router.get("/admin/dashboard", asyncHandler(adminController.getDashboard));
 router.get("/admin/organizations", validateQuery(organizationListQuerySchema), asyncHandler(adminController.listOrganizations));
 router.post("/admin/organizations", validateBody(createOrganizationSchema), asyncHandler(adminController.createOrganization));
 router.get("/admin/organizations/:organizationId", validateParams(orgIdParamSchema), asyncHandler(adminController.getOrganizationDetail));
-router.patch("/admin/organizations/:organizationId", validateParams(orgIdParamSchema), asyncHandler(adminController.getOrganizationDetail));
-router.delete("/admin/organizations/:organizationId", validateParams(orgIdParamSchema), asyncHandler(adminController.deleteOrganization));
+// Soft delete (archive) with a typed school name and a reason. POST, because it carries a body.
+router.post(
+  "/admin/organizations/:organizationId/delete",
+  validateParams(orgIdParamSchema),
+  validateBody(deleteOrganizationSchema),
+  asyncHandler(adminController.deleteOrganization)
+);
 
 router.post("/admin/organizations/:organizationId/suspend", validateParams(orgIdParamSchema), asyncHandler(adminController.suspendOrganization));
 router.post("/admin/organizations/:organizationId/reactivate", validateParams(orgIdParamSchema), asyncHandler(adminController.reactivateOrganization));
@@ -197,11 +204,17 @@ router.get(
 router.get("/admin/licenses", validateQuery(codeListQuerySchema), asyncHandler(adminController.listAllCodes));
 router.post(
   "/admin/organizations/:organizationId/licenses/generate",
+  codeGenerationRateLimiter,
   validateParams(orgIdParamSchema),
   validateBody(generateCodesSchema),
   asyncHandler(adminController.generateLicenses)
 );
-router.delete("/admin/licenses/:licenseId", validateParams(licenseIdParamSchema), asyncHandler(adminController.deleteLicense));
+router.post(
+  "/admin/licenses/:licenseId/delete",
+  validateParams(licenseIdParamSchema),
+  validateBody(deleteLicenseSchema),
+  asyncHandler(adminController.deleteLicense)
+);
 router.post(
   "/admin/licenses/:licenseId/revoke",
   validateParams(licenseIdParamSchema),
@@ -210,6 +223,7 @@ router.post(
 );
 router.post(
   "/admin/licenses/:licenseId/replace",
+  codeGenerationRateLimiter,
   validateParams(licenseIdParamSchema),
   validateBody(replaceLicenseSchema),
   asyncHandler(adminController.replaceLicense)

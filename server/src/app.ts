@@ -10,7 +10,11 @@ import publicRoutes from "./routes/publicRoutes";
 import authRoutes from "./routes/authRoutes";
 import adminRoutes from "./routes/adminRoutes";
 import schoolRoutes from "./routes/schoolRoutes";
-import organizationRoutes from "./routes/organizationRoutes";
+import internalRoutes from "./routes/internalRoutes";
+// The portal has no redeem or entitlement endpoints: redeeming a code is done only by the
+// CensorX app backend (Firebase Functions). The portal creates codes; it never redeems them.
+// Its only writes to userOrganizationEntitlements are the field-limited updates in
+// services/entitlementSync.ts.
 
 export function createApp() {
   const app = express();
@@ -32,19 +36,15 @@ export function createApp() {
   // bodies on these two admin-only paths. Everything else, the app included, keeps 1 MB.
   app.use(["/api/v1/admin/codes/workbook", "/api/v1/admin/student-ids/parse"], express.json({ limit: "8mb" }));
   app.use(express.json({ limit: "1mb" }));
-  app.use(pinoHttp({ logger }));
-
-  // TODO: When APP_CHECK_ENFORCED=true, verify the X-Firebase-AppCheck
-  // header here (via firebase-admin/app-check) before requests reach
-  // the redemption routes. Left as an explicit follow-up because App
-  // Check must first be configured in the shared Firebase project.
+  // Never log the Authorization header (Firebase ID tokens, Scheduler OIDC tokens).
+  app.use(pinoHttp({ logger, redact: ["req.headers.authorization", "req.headers.cookie"] }));
 
   const v1 = express.Router();
   v1.use(publicRoutes);
+  v1.use(internalRoutes);
   v1.use(authRoutes);
   v1.use(adminRoutes);
   v1.use(schoolRoutes);
-  v1.use(organizationRoutes);
 
   app.use("/api/v1", v1);
 

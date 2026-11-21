@@ -9,6 +9,8 @@ import {
   sumLiveSeatLimit,
 } from "../repositories/organizationRepository";
 import { writeAuditLog } from "../repositories/auditLogRepository";
+import { getAllPaged } from "../utils/pagedQuery";
+import { endAccessPatch, updateEntitlements, type EntitlementChange } from "./entitlementSync";
 import type {
   Organization,
   OrganizationActivationCode,
@@ -84,12 +86,21 @@ export async function runExpirySweep(
   const actorUid = options.actorUid ?? "system:expiry-sweep";
   const nowTimestamp = Timestamp.fromDate(now);
 
-  const [subscriptionsSnap, licensesSnap, codesSnap, orgsSnap] = await Promise.all([
-    db.collection(Collections.organizationSubscriptions).get(),
-    db.collection(Collections.organizationLicenses).get(),
-    db.collection(Collections.organizationActivationCodes).get(),
-    db.collection(Collections.organizations).get(),
+  // Reads are paged, and limited to what can still change: licences that are ACTIVE or UNUSED and
+  // codes that are UNUSED (every other status is final for the sweep). Batch periods and schools
+  // are read whole; there is one document per batch / per school, not per student.
+  const licenses = db.collection(Collections.organizationLicenses);
+  const [subscriptionDocs, activeLicenseDocs, unusedLicenseDocs, codeDocs, orgDocs] = await Promise.all([
+    getAllPaged(db.collection(Collections.organizationSubscriptions)),
+    getAllPaged(licenses.where("status", "==", "ACTIVE")),
+    getAllPaged(licenses.where("status", "==", "UNUSED")),
+    getAllPaged(db.collection(Collections.organizationActivationCodes).where("status", "==", "UNUSED")),
+    getAllPaged(db.collection(Collections.organizations)),
   ]);
+  const subscriptionsSnap = { docs: subscriptionDocs };
+  const licensesSnap = { docs: [...activeLicenseDocs, ...unusedLicenseDocs] };
+  const codesSnap = { docs: codeDocs };
+  const orgsSnap = { docs: orgDocs };
 
   const subscriptionById = new Map<string, OrganizationSubscription>();
   subscriptionsSnap.docs.forEach((doc) =>
@@ -168,34 +179,38 @@ export async function runExpirySweep(
   });
 
   // 2b. Expire an entitlement only when the licence it actually points at is
-  //     the one going away AND the student has nothing else still live.
+  //     the one going away AND the student has nothing else still live. Written after the
+  //     licences, in transactions (see entitlementSync).
+  const entitlementChanges: EntitlementChange[] = [];
   const entitlementsHandled = new Set<string>();
   for (const license of expiringWithStudent) {
     const studentUid = license.studentUid!;
     if (entitlementsHandled.has(studentUid)) continue;
     entitlementsHandled.add(studentUid);
 
-    const entitlementRef = db.collection(Collections.userOrganizationEntitlements).doc(studentUid);
-    const entitlementSnap = await entitlementRef.get();
-    if (!entitlementSnap.exists) continue;
-
-    const entitlement = entitlementSnap.data() as { status?: string; licenseId?: string };
-    if (entitlement.status === "EXPIRED") continue;
-
-    // Pointing at a different licence: this expiry does not describe them.
-    if (entitlement.licenseId && !expiringLicenseIds.has(entitlement.licenseId)) continue;
-
     // Still holding a live licence elsewhere: leave access intact.
     if (stillLiveAfterSweep(studentUid, expiringLicenseIds)) continue;
 
-    writer.add((batch) =>
-      batch.set(
-        entitlementRef,
-        { status: "EXPIRED", serverCheckedAt: nowTimestamp, updatedAt: nowTimestamp },
-        { merge: true }
-      )
-    );
-    result.entitlementsExpired++;
+    entitlementChanges.push({
+      studentUid,
+      // Pointing at a different licence: this expiry does not describe them (checked in the transaction).
+      licenseIds: expiringLicenseIds,
+      patch: endAccessPatch("EXPIRED", nowTimestamp),
+      onlyIfStatus: ["ACTIVE"],
+    });
+  }
+
+  // Codes whose licence is not ACTIVE/UNUSED were not read above; fetch those few by id.
+  const missingLicenseIds = Array.from(
+    new Set(
+      codesSnap.docs
+        .map((doc) => (doc.data() as OrganizationActivationCode).licenseId)
+        .filter((id) => id && !licenseById.has(id))
+    )
+  );
+  for (const licenseId of missingLicenseIds) {
+    const snap = await db.collection(Collections.organizationLicenses).doc(licenseId).get();
+    if (snap.exists) licenseById.set(licenseId, snap.data() as OrganizationLicense);
   }
 
   // 3. Unredeemed codes whose coverage has lapsed.
@@ -227,6 +242,7 @@ export async function runExpirySweep(
     subscriptionsByOrg.set(subscription.organizationId, bucket);
   });
 
+  const orgUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; released: number; update: Record<string, unknown> }> = [];
   orgsSnap.docs.forEach((doc) => {
     const org = doc.data() as Organization;
     const released = seatsReleasedByOrg.get(org.organizationId) ?? 0;
@@ -243,7 +259,6 @@ export async function runExpirySweep(
 
     const update: Record<string, unknown> = { updatedAt: serverTimestamp() };
     if (released > 0) {
-      update.activatedSeats = Math.max(0, (org.activatedSeats ?? 0) - released);
       result.seatsReleased += released;
     }
     if (purchasedChanged) {
@@ -254,10 +269,30 @@ export async function runExpirySweep(
       result.organizationsExpired++;
     }
 
-    writer.add((batch) => batch.update(doc.ref, update));
+    orgUpdates.push({ ref: doc.ref, released, update });
   });
 
   result.writes = await writer.commit();
+
+  const entitlements = await updateEntitlements(entitlementChanges, nowTimestamp);
+  result.entitlementsExpired = entitlements.updated;
+  result.writes += entitlements.updated;
+
+  // activatedSeats is shared with the CensorX app, which increments it inside its redemption
+  // transaction. Re-read it inside a transaction so a code redeemed while this sweep was running
+  // is never overwritten by the value read at the start of the sweep.
+  for (const { ref, released, update } of orgUpdates) {
+    await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(ref);
+      if (!fresh.exists) return;
+      const full = { ...update };
+      if (released > 0) {
+        full.activatedSeats = Math.max(0, ((fresh.data() as Organization).activatedSeats ?? 0) - released);
+      }
+      tx.update(ref, full);
+    });
+    result.writes++;
+  }
   result.durationMs = Date.now() - startedAt;
 
   if (result.writes > 0) {

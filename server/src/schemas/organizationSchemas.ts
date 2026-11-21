@@ -394,6 +394,19 @@ export const organizationListQuerySchema = z.object({
   pageSize: z.coerce.number().int().positive().max(100).default(10),
 });
 
+/** Every destructive action needs a reason; it is stored and written to organizationAuditLogs. */
+const destructiveReason = z.string().trim().min(3, "Give a reason (at least 3 characters).").max(500);
+
 export const deleteBatchSchema = z.object({
   confirmSchoolName: z.string().min(1).max(200),
+  reason: destructiveReason,
+});
+
+export const deleteLicenseSchema = z.object({
+  reason: destructiveReason,
+});
+
+export const deleteOrganizationSchema = z.object({
+  confirmSchoolName: z.string().min(1).max(200),
+  reason: destructiveReason,
 });

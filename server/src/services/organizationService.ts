@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import { Collections } from "../config/collections";
-import { adminAuth } from "../config/firebaseAdmin";
 import { logger } from "../config/logger";
 import { db, newDocId, serverTimestamp } from "../repositories/firestoreRepository";
 import {
@@ -14,9 +13,14 @@ import { ApiError } from "../middleware/errorHandler";
 import { sendSchoolAdminWelcomeEmail } from "./emailService";
 import { buildPaymentRecord, sendBillForOrganization } from "./billService";
 import { cancelBatch, extendBatch, renewBatch } from "./batchSubscriptionService";
-import { hasActiveCodeStatuses } from "../utils/deleteGuards";
+import { hasActiveCodeStatuses, isSchoolNameConfirmationValid } from "../utils/deleteGuards";
+import { auditPortalAccessDisabled, provisionSchoolAdminLogin } from "./portalLoginService";
+import { endAccessPatch, updateEntitlements, type EntitlementChange } from "./entitlementSync";
+import { getAllPaged } from "../utils/pagedQuery";
+import { getEffectiveLicenseStatus } from "../repositories/organizationRepository";
+import { Timestamp } from "firebase-admin/firestore";
 import type { CreateOrganizationInput, RenewSubscriptionInput } from "../types/serviceInputs";
-import type { ActivationCodeStatus } from "../models/types";
+import type { ActivationCodeStatus, OrganizationLicense, OrganizationSubscription } from "../models/types";
 
 const PASSWORD_LENGTH = 16;
 
@@ -51,13 +55,24 @@ function makeOrganizationIdentifier(name: string, organizationId: string): strin
   return `${slug || "school"}-${organizationId.slice(-6).toLowerCase()}`;
 }
 
-async function cleanupCreatedSchool(input: { uid?: string; organizationId?: string }) {
+/**
+ * Undoes a school creation that failed halfway. The Firebase Auth login is NEVER deleted (Auth is
+ * shared with the CensorX app): it stays recorded in portalAdmins with no portal access, so trying
+ * again with the same email reuses it (see provisionSchoolAdminLogin).
+ */
+async function cleanupCreatedSchool(input: { uid?: string; organizationId?: string; actorUid: string }) {
   try {
     if (input.uid) {
-      await adminAuth.deleteUser(input.uid).catch((err: any) => {
-        if (err?.code !== "auth/user-not-found") throw err;
-      });
       await db.collection(Collections.portalUsers).doc(input.uid).delete().catch(() => undefined);
+      await writeAuditLog({
+        actorUid: input.actorUid,
+        actorRole: "SUPER_ADMIN",
+        action: "PORTAL_LOGIN_CREATE_ROLLED_BACK",
+        organizationId: input.organizationId ?? null,
+        targetType: "login",
+        targetId: input.uid,
+        metadata: { firebaseAuthUserKept: true },
+      }).catch(() => undefined);
     }
     if (input.organizationId) {
       await db.collection(Collections.organizations).doc(input.organizationId).delete().catch(() => undefined);
@@ -86,11 +101,15 @@ export async function createOrganization(input: CreateOrganizationInput, actorUi
   const payment = input.payment ? buildPaymentRecord(input.payment, organizationId) : null;
 
   try {
-    const authUser = await adminAuth.createUser({
+    // Guarded: refuses CensorX app accounts and any login the portal did not create.
+    const login = await provisionSchoolAdminLogin({
       email: input.contactEmail,
-      password: tempPassword,
       displayName: input.contactName,
+      password: tempPassword,
+      organizationId,
+      actorUid,
     });
+    const authUser = { uid: login.uid };
     schoolAdminUid = authUser.uid;
 
     await db.runTransaction(async (tx) => {
@@ -178,7 +197,7 @@ export async function createOrganization(input: CreateOrganizationInput, actorUi
 
     return { organizationId, schoolAdminUid: authUser.uid, emailSent: true, billEmail };
   } catch (err) {
-    await cleanupCreatedSchool({ uid: schoolAdminUid, organizationId });
+    await cleanupCreatedSchool({ uid: schoolAdminUid, organizationId, actorUid });
     if (err instanceof ApiError) throw err;
     if (typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "auth/email-already-exists") {
       throw new ApiError(409, "SCHOOL_ADMIN_EMAIL_EXISTS", "A portal account already exists for this email.");
@@ -293,6 +312,24 @@ export async function increaseSeats(organizationId: string, additionalSeats: num
   });
 }
 
+/** The school's licences that hold a student (stored ACTIVE), read in pages. */
+async function listActiveLicenses(organizationId: string): Promise<OrganizationLicense[]> {
+  const docs = await getAllPaged(
+    db
+      .collection(Collections.organizationLicenses)
+      .where("organizationId", "==", organizationId)
+      .where("status", "==", "ACTIVE")
+  );
+  return docs.map((doc) => doc.data() as OrganizationLicense);
+}
+
+/**
+ * Suspend / reactivate a whole school. The app decides access from each student's entitlement
+ * only, so the change is passed on there too:
+ *   - suspend: entitlements of this school's licences that are ACTIVE become SUSPENDED;
+ *   - reactivate: SUSPENDED ones become ACTIVE again when the licence is still covered, or
+ *     EXPIRED when its batch ended meanwhile.
+ */
 export async function setOrganizationStatus(
   organizationId: string,
   status: "ACTIVE" | "SUSPENDED",
@@ -309,6 +346,33 @@ export async function setOrganizationStatus(
     .doc(organizationId)
     .update({ status, updatedAt: serverTimestamp(), updatedBy: actorUid });
 
+  const now = Timestamp.now();
+  const licenses = (await listActiveLicenses(organizationId)).filter((license) => license.studentUid);
+  let changes: EntitlementChange[];
+  if (status === "SUSPENDED") {
+    changes = licenses.map((license) => ({
+      studentUid: license.studentUid!,
+      licenseIds: [license.licenseId],
+      patch: endAccessPatch("SUSPENDED", now),
+      onlyIfStatus: ["ACTIVE"],
+    }));
+  } else {
+    const subscriptionById = new Map<string, OrganizationSubscription>();
+    (await listOrganizationSubscriptions(organizationId)).forEach((subscription) =>
+      subscriptionById.set(subscription.subscriptionId, subscription)
+    );
+    changes = licenses.map((license) => {
+      const live = getEffectiveLicenseStatus(license, subscriptionById.get(license.subscriptionId), now.toDate()) === "ACTIVE";
+      return {
+        studentUid: license.studentUid!,
+        licenseIds: [license.licenseId],
+        patch: live ? { status: "ACTIVE" as const } : endAccessPatch("EXPIRED", now),
+        onlyIfStatus: ["SUSPENDED"],
+      };
+    });
+  }
+  const { updated } = await updateEntitlements(changes, now);
+
   await writeAuditLog({
     actorUid,
     actorRole: "SUPER_ADMIN",
@@ -316,15 +380,28 @@ export async function setOrganizationStatus(
     organizationId,
     targetType: "organization",
     targetId: organizationId,
-    metadata: {},
+    metadata: { appEntitlementsChanged: updated },
   });
+  return { appEntitlementsChanged: updated };
 }
 
-export async function deleteOrganization(organizationId: string, actorUid: string) {
+/**
+ * Soft delete (archive). Needs a reason and the school's name typed exactly. Nothing is removed
+ * from Firestore and no Firebase Auth user is deleted: the school becomes ARCHIVED, its batches
+ * CANCELLED, its portal logins DISABLED, and any student still holding a licence loses app access.
+ */
+export async function deleteOrganization(
+  organizationId: string,
+  input: { reason: string; confirmSchoolName: string },
+  actorUid: string
+) {
   const org = await getOrganization(organizationId);
   if (!org) throw new ApiError(404, "ORG_NOT_FOUND", "School not found.");
   if (org.status === "ARCHIVED") {
     return;
+  }
+  if (!isSchoolNameConfirmationValid(input.confirmSchoolName, org.name)) {
+    throw new ApiError(400, "CONFIRMATION_MISMATCH", "Type the school name exactly to confirm deleting this school.");
   }
 
   // Effective status, not the stored field: codes whose coverage has lapsed are
@@ -351,16 +428,19 @@ export async function deleteOrganization(organizationId: string, actorUid: strin
     .where("organizationId", "==", organizationId)
     .get();
 
-  for (const userDoc of portalUsersSnap.docs) {
-    await adminAuth.deleteUser(userDoc.id).catch((err: any) => {
-      if (err?.code !== "auth/user-not-found") throw err;
-    });
-  }
+  // Soft-disable only. Firebase Auth is shared with the CensorX app, so the same login may also be
+  // a parent account there: never delete Auth users from the portal. portalUsers.status DISABLED
+  // already blocks every portal route (requirePortalUser).
+  const disabledUids = portalUsersSnap.docs
+    .filter((doc) => (doc.data() as { status?: string }).status !== "DISABLED")
+    .map((doc) => doc.id);
 
   const batch = db.batch();
   const now = serverTimestamp();
   batch.update(db.collection(Collections.organizations).doc(organizationId), {
     status: "ARCHIVED",
+    archivedAt: now,
+    archiveReason: input.reason,
     updatedAt: now,
     updatedBy: actorUid,
   });
@@ -369,11 +449,32 @@ export async function deleteOrganization(organizationId: string, actorUid: strin
     batch.update(doc.ref, { status: "CANCELLED", updatedAt: now });
   });
 
-  portalUsersSnap.docs.forEach((doc) => {
-    batch.update(doc.ref, { status: "DISABLED", updatedAt: now });
+  disabledUids.forEach((uid) => {
+    batch.update(db.collection(Collections.portalUsers).doc(uid), { status: "DISABLED", updatedAt: now });
   });
 
   await batch.commit();
+
+  // Normally none are left (active codes block the delete), but a licence still ACTIVE must not
+  // keep app access for a school that no longer exists.
+  const stamp = Timestamp.now();
+  const { updated: appAccessEnded } = await updateEntitlements(
+    (await listActiveLicenses(organizationId))
+      .filter((license) => license.studentUid)
+      .map((license) => ({
+        studentUid: license.studentUid!,
+        licenseIds: [license.licenseId],
+        patch: endAccessPatch("REVOKED", stamp),
+      })),
+    stamp
+  );
+
+  await auditPortalAccessDisabled({
+    uids: disabledUids,
+    organizationId,
+    reason: `School deleted: ${input.reason}`,
+    actorUid,
+  });
 
   await writeAuditLog({
     actorUid,
@@ -382,6 +483,6 @@ export async function deleteOrganization(organizationId: string, actorUid: strin
     organizationId,
     targetType: "organization",
     targetId: organizationId,
-    metadata: { disabledPortalUsers: portalUsersSnap.size },
+    metadata: { reason: input.reason, softDelete: true, disabledPortalUsers: disabledUids.length, appAccessEnded },
   });
 }

@@ -14,6 +14,13 @@ import {
 import { writeAuditLog } from "../repositories/auditLogRepository";
 import { ApiError } from "../middleware/errorHandler";
 import { hashFromRawCode } from "./codeCryptoService";
+import {
+  applyEntitlementChangeInTransaction,
+  endAccessPatch,
+  readEntitlementInTransaction,
+  updateEntitlements,
+  type EntitlementChange,
+} from "./entitlementSync";
 import { CODE_ROW_FIELDS, LICENSE_CODE_ROW_FIELDS, onlyFields } from "../utils/firestoreFields";
 import { batchLabelOf, findClassRecord, findPendingBatch, markBatchGenerated } from "./batchService";
 import { createBatch } from "./batchSubscriptionService";
@@ -753,48 +760,90 @@ export async function listCodeRows(filters: CodeListFilters) {
   };
 }
 
+/**
+ * Revokes ONE licence and cuts the student's access in the CensorX app: the licence, its code,
+ * the school's seat count and the student's entitlement change in one transaction. The app reads
+ * only the entitlement, so without that last step a revoked student kept protection.
+ */
 export async function revokeLicense(licenseId: string, reason: string, actorUid: string) {
-  const licenseRef = db.collection(Collections.organizationLicenses).doc(licenseId);
-  const snap = await licenseRef.get();
-  if (!snap.exists) throw new ApiError(404, "LICENSE_NOT_FOUND", "License not found.");
-  const license = snap.data() as OrganizationLicense;
-
-  await db.runTransaction(async (tx) => {
-    const orgRef = db.collection(Collections.organizations).doc(license.organizationId);
-    const orgSnap = license.status === "ACTIVE" ? await tx.get(orgRef) : null;
-
-    tx.update(licenseRef, {
-      status: "REVOKED",
-      revokedAt: serverTimestamp(),
-      revokedBy: actorUid,
-      revocationReason: reason,
-      updatedAt: serverTimestamp(),
-    });
-
-    const codesSnap = await db
-      .collection(Collections.organizationActivationCodes)
-      .where("licenseId", "==", licenseId)
-      .limit(1)
-      .get();
-
-    codesSnap.forEach((doc) => {
-      tx.update(doc.ref, { status: "REVOKED" });
-    });
-
-    if (license.status === "ACTIVE" && orgSnap?.exists) {
-      const currentSeats = (orgSnap.data() as Organization).activatedSeats;
-      tx.update(orgRef, { activatedSeats: Math.max(0, currentSeats - 1), updatedAt: serverTimestamp() });
-    }
+  const outcome = await endLicense({
+    licenseId,
+    licenseStatus: "REVOKED",
+    codeStatus: "REVOKED",
+    entitlementStatus: "REVOKED",
+    reason,
+    actorUid,
   });
 
   await writeAuditLog({
     actorUid,
     actorRole: "SUPER_ADMIN",
     action: "LICENSE_REVOKED",
-    organizationId: license.organizationId,
+    organizationId: outcome.organizationId,
     targetType: "license",
     targetId: licenseId,
-    metadata: { reason },
+    metadata: { reason, previousStatus: outcome.previousStatus, appAccessEnded: outcome.entitlementUpdated },
+  });
+}
+
+/**
+ * Shared by revoke and delete. Everything is read inside the transaction (Firestore needs reads
+ * before writes), so a redeem by the app at the same moment is seen and never overwritten.
+ */
+async function endLicense(input: {
+  licenseId: string;
+  licenseStatus: Extract<LicenseStatus, "REVOKED" | "DELETED">;
+  codeStatus: Extract<ActivationCodeStatus, "REVOKED" | "DELETED">;
+  entitlementStatus: "REVOKED";
+  reason: string;
+  actorUid: string;
+}) {
+  const licenseRef = db.collection(Collections.organizationLicenses).doc(input.licenseId);
+  const codesQuery = db.collection(Collections.organizationActivationCodes).where("licenseId", "==", input.licenseId).limit(1);
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(licenseRef);
+    if (!snap.exists) throw new ApiError(404, "LICENSE_NOT_FOUND", "License not found.");
+    const license = snap.data() as OrganizationLicense;
+    if (license.status === input.licenseStatus) {
+      throw new ApiError(409, "LICENSE_ALREADY_ENDED", `This licence is already ${input.licenseStatus.toLowerCase()}.`);
+    }
+    if (license.status === "DELETED" || license.status === "REMOVED_BY_PARENT") {
+      throw new ApiError(409, "LICENSE_ALREADY_ENDED", "This licence has already been removed.");
+    }
+
+    const orgRef = db.collection(Collections.organizations).doc(license.organizationId);
+    const [codesSnap, orgSnap, entitlement] = await Promise.all([
+      tx.get(codesQuery),
+      license.status === "ACTIVE" ? tx.get(orgRef) : Promise.resolve(null),
+      license.studentUid ? readEntitlementInTransaction(tx, license.studentUid) : Promise.resolve(undefined),
+    ]);
+
+    const now = Timestamp.now();
+    tx.update(licenseRef, {
+      status: input.licenseStatus,
+      revokedAt: now,
+      revokedBy: input.actorUid,
+      revocationReason: input.reason,
+      updatedAt: now,
+    });
+    codesSnap.docs.forEach((doc) => tx.update(doc.ref, { status: input.codeStatus }));
+
+    if (license.status === "ACTIVE" && orgSnap?.exists) {
+      const currentSeats = (orgSnap.data() as Organization).activatedSeats ?? 0;
+      tx.update(orgRef, { activatedSeats: Math.max(0, currentSeats - 1), updatedAt: now });
+    }
+
+    const entitlementUpdated = license.studentUid
+      ? applyEntitlementChangeInTransaction(
+          tx,
+          entitlement,
+          { studentUid: license.studentUid, licenseIds: [input.licenseId], patch: endAccessPatch(input.entitlementStatus, now) },
+          now
+        )
+      : false;
+
+    return { organizationId: license.organizationId, previousStatus: license.status, entitlementUpdated };
   });
 }
 
@@ -866,55 +915,28 @@ export async function replaceLicense(licenseId: string, reason: string | undefin
   return result;
 }
 
-export async function deleteLicense(licenseId: string, actorUid: string) {
-  const licenseRef = db.collection(Collections.organizationLicenses).doc(licenseId);
-  const snap = await licenseRef.get();
-  if (!snap.exists) throw new ApiError(404, "LICENSE_NOT_FOUND", "License not found.");
-  const license = snap.data() as OrganizationLicense;
-
-  const codeSnap = await db
-    .collection(Collections.organizationActivationCodes)
-    .where("licenseId", "==", licenseId)
-    .limit(1)
-    .get();
-
-  await db.runTransaction(async (tx) => {
-    const orgRef = db.collection(Collections.organizations).doc(license.organizationId);
-    const orgSnap = license.status === "ACTIVE" ? await tx.get(orgRef) : null;
-    const now = serverTimestamp();
-
-    tx.update(licenseRef, {
-      status: "DELETED" satisfies LicenseStatus,
-      revokedAt: now,
-      revokedBy: actorUid,
-      revocationReason: "Deleted by admin",
-      updatedAt: now,
-    });
-
-    codeSnap.docs.forEach((doc) => tx.update(doc.ref, { status: "DELETED" satisfies ActivationCodeStatus }));
-
-    if (license.status === "ACTIVE" && orgSnap?.exists) {
-      const currentSeats = (orgSnap.data() as Organization).activatedSeats;
-      tx.update(orgRef, { activatedSeats: Math.max(0, currentSeats - 1), updatedAt: now });
-    }
-
-    if (license.studentUid) {
-      tx.set(
-        db.collection(Collections.userOrganizationEntitlements).doc(license.studentUid),
-        { status: "DELETED", updatedAt: now, serverCheckedAt: Timestamp.now() },
-        { merge: true }
-      );
-    }
+/**
+ * Soft delete: the licence and its code are marked DELETED (nothing is removed from Firestore),
+ * the seat is released and the student's app access ends. A reason is required and audited.
+ */
+export async function deleteLicense(licenseId: string, reason: string, actorUid: string) {
+  const outcome = await endLicense({
+    licenseId,
+    licenseStatus: "DELETED",
+    codeStatus: "DELETED",
+    entitlementStatus: "REVOKED",
+    reason: `Deleted by admin: ${reason}`,
+    actorUid,
   });
 
   await writeAuditLog({
     actorUid,
     actorRole: "SUPER_ADMIN",
     action: "LICENSE_DELETED",
-    organizationId: license.organizationId,
+    organizationId: outcome.organizationId,
     targetType: "license",
     targetId: licenseId,
-    metadata: { softDelete: true },
+    metadata: { softDelete: true, reason, previousStatus: outcome.previousStatus, appAccessEnded: outcome.entitlementUpdated },
   });
 }
 
@@ -922,6 +944,7 @@ export async function deleteCodeBatch(input: {
   organizationId: string;
   batchName: string;
   confirmSchoolName: string;
+  reason: string;
   actorUid: string;
 }) {
   const org = await getOrganization(input.organizationId);
@@ -956,6 +979,7 @@ export async function deleteCodeBatch(input: {
     writeCount++;
   };
 
+  const entitlementChanges: EntitlementChange[] = [];
   codesSnap.docs.forEach((doc) => addWrite((batch) => batch.update(doc.ref, { status: "DELETED" })));
 
   licenseSnaps.forEach((licenseSnap) => {
@@ -968,33 +992,38 @@ export async function deleteCodeBatch(input: {
         status: "DELETED",
         revokedAt: now,
         revokedBy: input.actorUid,
-        revocationReason: `Deleted with sheet ${input.batchName}`,
+        revocationReason: `Deleted with sheet ${input.batchName}: ${input.reason}`,
         updatedAt: now,
       })
     );
 
     if (license.studentUid) {
-      addWrite((batch) =>
-        batch.set(
-          db.collection(Collections.userOrganizationEntitlements).doc(license.studentUid!),
-          { status: "DELETED", updatedAt: now, serverCheckedAt: Timestamp.now() },
-          { merge: true }
-        )
-      );
+      entitlementChanges.push({
+        studentUid: license.studentUid,
+        licenseIds: [license.licenseId],
+        patch: endAccessPatch("REVOKED", Timestamp.now()),
+      });
     }
   });
 
-  if (activeRedeemedDeleted > 0) {
-    addWrite((batch) =>
-      batch.update(db.collection(Collections.organizations).doc(input.organizationId), {
-        activatedSeats: Math.max(0, org.activatedSeats - activeRedeemedDeleted),
-        updatedAt: now,
-        updatedBy: input.actorUid,
-      })
-    );
-  }
-
   await Promise.all(batches.map((batch) => batch.commit()));
+  // The app reads only the entitlement: end access for the students of the deleted codes.
+  const { updated: appAccessEnded } = await updateEntitlements(entitlementChanges);
+
+  // activatedSeats is also incremented by the CensorX app when a parent redeems a code: re-read
+  // it in a transaction instead of writing back the value read before the batches above.
+  if (activeRedeemedDeleted > 0) {
+    const orgRef = db.collection(Collections.organizations).doc(input.organizationId);
+    await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(orgRef);
+      const current = (fresh.data() as Organization | undefined)?.activatedSeats ?? 0;
+      tx.update(orgRef, {
+        activatedSeats: Math.max(0, current - activeRedeemedDeleted),
+        updatedAt: serverTimestamp(),
+        updatedBy: input.actorUid,
+      });
+    });
+  }
 
   await writeAuditLog({
     actorUid: input.actorUid,
@@ -1003,7 +1032,7 @@ export async function deleteCodeBatch(input: {
     organizationId: input.organizationId,
     targetType: "codeBatch",
     targetId: input.batchName,
-    metadata: { softDelete: true, codesDeleted: codesSnap.size, activeRedeemedDeleted },
+    metadata: { softDelete: true, reason: input.reason, codesDeleted: codesSnap.size, activeRedeemedDeleted, appAccessEnded },
   });
 
   return { deletedCodes: codesSnap.size, activeRedeemedDeleted };

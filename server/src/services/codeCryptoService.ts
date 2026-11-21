@@ -53,8 +53,17 @@ export function generateActivationCode(): string {
  * removes whitespace, removes hyphens, uppercases. This MUST match the
  * normalization performed by the Android redemption client/service.
  */
+//
+// KEEP IN STEP WITH the CensorX app backend: Censorxtaramsa/functions/src/services/
+// organizationService.ts -> normalizeActivationCode() and hashActivationCode(). The expression
+// below is copied from there verbatim; codeHashParity.test.ts pins both to the same digest.
 export function normalizeActivationCode(rawCode: string): string {
-  return rawCode.replace(/[\s-]/g, "").toUpperCase();
+  return rawCode.replace(/[\s-]+/g, "").trim().toUpperCase();
+}
+
+/** HMAC-SHA256(normalizedCode, pepper) — hex digest. Pure, for tests and parity checks. */
+export function hashActivationCodeWithPepper(normalizedCode: string, pepper: string): string {
+  return crypto.createHmac("sha256", pepper).update(normalizedCode).digest("hex");
 }
 
 /**
@@ -63,7 +72,7 @@ export function normalizeActivationCode(rawCode: string): string {
  * redemption. Never store or return plaintext codes after creation.
  */
 export function hashActivationCode(normalizedCode: string): string {
-  return crypto.createHmac("sha256", env.ORG_CODE_PEPPER).update(normalizedCode).digest("hex");
+  return hashActivationCodeWithPepper(normalizedCode, env.ORG_CODE_PEPPER);
 }
 
 /** Last 4 characters of the *normalized* code, safe to store/display. */

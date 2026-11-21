@@ -1,0 +1,23 @@
+# Files `gcloud run deploy --source .` must NEVER upload to Cloud Build.
+.gcloudignore
+.git
+.gitignore
+.claude
+**/.env
+**/.env.*
+!**/.env.example
+*firebase-adminsdk*.json
+service-account*.json
+**/*.pem
+**/*.key
+**/node_modules
+**/dist
+**/coverage
+**/*.log
+**/*.tsbuildinfo
+help.txt
+commands
+docs
+client/src
+client/public
+client/dist

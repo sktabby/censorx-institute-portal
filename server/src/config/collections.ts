@@ -20,4 +20,11 @@ export const Collections = {
   organizationNotifications: "organizationNotifications",
   /** Portal-only: encrypted full codes for school download. The Android app never reads this. */
   organizationCodeVault: "organizationCodeVault",
+  /** Portal-only: one lease document per background job, so two runs never overlap. */
+  portalJobLocks: "portalJobLocks",
+  /**
+   * Portal-only: one document per Firebase Auth login the portal created (school admins). The
+   * portal changes only logins recorded here; see portalLoginService.
+   */
+  portalAdmins: "portalAdmins",
 } as const;

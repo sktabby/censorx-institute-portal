@@ -330,16 +330,15 @@ describe("[3] student access after a batch renewal", () => {
     });
   });
 
-  it("goes EXPIRED after the sweep, then ACTIVE again after renewal — verified via refreshEntitlement", async () => {
+  it("goes EXPIRED after the sweep, then ACTIVE again after renewal — verified on the entitlement the app reads", async () => {
     const { runExpirySweep } = await import("../expirySweepService");
-    const { refreshEntitlement } = await import("../redemptionService");
     const { renewBatch } = await import("../batchSubscriptionService");
 
     // Sweep locks the student out.
     await runExpirySweep({ now: new Date("2026-06-01T00:00:00.000Z") });
     expect(firestoreMock.getStore("userOrganizationEntitlements").get("student-1")?.status).toBe("EXPIRED");
 
-    const afterSweep = await refreshEntitlement("student-1");
+    const afterSweep = (firestoreMock.getStore("userOrganizationEntitlements").get("student-1") ?? {});
     expect(afterSweep.status).toBe("EXPIRED");
 
     // Renew the batch the student's licence belongs to.
@@ -352,7 +351,7 @@ describe("[3] student access after a batch renewal", () => {
     expect(entitlement?.subscriptionId).toBe(result.subscriptionId);
 
     // ...and independently re-derived by the endpoint the Android client calls.
-    const refreshed = await refreshEntitlement("student-1");
+    const refreshed = (firestoreMock.getStore("userOrganizationEntitlements").get("student-1") ?? {});
     expect(refreshed.status).toBe("ACTIVE");
 
     // The licence itself is live again, on the same activation code.
@@ -384,7 +383,7 @@ describe("[4] deleteOrganization with only long-expired codes", () => {
   it("archives the school instead of refusing on stale UNUSED codes", async () => {
     const { deleteOrganization } = await import("../organizationService");
 
-    await expect(deleteOrganization("org-1", "super-admin")).resolves.toBeUndefined();
+    await expect(deleteOrganization("org-1", { reason: "School left the programme", confirmSchoolName: "Moonstar Academy" }, "super-admin")).resolves.toBeUndefined();
     expect(firestoreMock.getStore("organizations").get("org-1")?.status).toBe("ARCHIVED");
   });
 
@@ -394,7 +393,7 @@ describe("[4] deleteOrganization with only long-expired codes", () => {
     seedSubscription("sub-live", FUTURE);
     seedPair("live", "l1", "sub-live", "UNUSED", "UNUSED", null, FUTURE);
 
-    await expect(deleteOrganization("org-1", "super-admin")).rejects.toMatchObject({
+    await expect(deleteOrganization("org-1", { reason: "School left the programme", confirmSchoolName: "Moonstar Academy" }, "super-admin")).rejects.toMatchObject({
       code: "ACTIVE_CODES_REMAIN",
     });
   });

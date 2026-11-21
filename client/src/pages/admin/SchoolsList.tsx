@@ -8,6 +8,7 @@ import SearchBox from "../../components/SearchBox";
 import DataTable from "../../components/DataTable";
 import { MobileActions, MobileField, MobileFields } from "../../components/MobileCard";
 import StatusBadge from "../../components/StatusBadge";
+import ConfirmReasonDialog from "../../components/ConfirmReasonDialog";
 import { apiClient, type ApiResponse, type PagedResult } from "../../api/client";
 import { adminNavItems } from "./navItems";
 
@@ -68,6 +69,7 @@ export default function SchoolsList() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<OrgRow | null>(null);
 
   useEffect(() => {
     refresh();
@@ -90,21 +92,23 @@ export default function SchoolsList() {
     }
   }
 
-  async function deleteSchool(row: OrgRow) {
+  function askDeleteSchool(row: OrgRow) {
     if (row.activeCodesRemaining > 0) {
       setError("Delete all active codes for this school first (Manage Codes section) before deleting the school.");
       return;
     }
-    if (!window.confirm(`Archive ${row.name} and disable its school admin account?`)) return;
-    setBusyId(row.organizationId);
     setError(null);
-    setMessage(null);
+    setDeleteTarget(row);
+  }
+
+  // Soft delete (archive) with a reason and the typed school name; both are checked on the server.
+  async function deleteSchool(row: OrgRow, reason: string, confirmSchoolName: string) {
+    setBusyId(row.organizationId);
     try {
-      await apiClient.delete(`/admin/organizations/${row.organizationId}`);
-      setMessage("School archived.");
+      await apiClient.post(`/admin/organizations/${row.organizationId}/delete`, { reason, confirmSchoolName });
+      setDeleteTarget(null);
+      setMessage("School archived. Its portal login is disabled; nothing was erased.");
       await refresh();
-    } catch (err: any) {
-      setError(err?.response?.data?.error?.message ?? "Failed to delete school.");
     } finally {
       setBusyId(null);
     }
@@ -117,7 +121,7 @@ export default function SchoolsList() {
           View
         </Link>
         <button
-          onClick={() => deleteSchool(r)}
+          onClick={() => askDeleteSchool(r)}
           disabled={busyId === r.organizationId || r.activeCodesRemaining > 0}
           className="cx-link-danger"
         >
@@ -226,6 +230,22 @@ export default function SchoolsList() {
           Next
         </button>
       </div>
+      {deleteTarget && (
+        <ConfirmReasonDialog
+          key={deleteTarget.organizationId}
+          title={`Delete ${deleteTarget.name}?`}
+          confirmLabel="Delete school"
+          busyLabel="Deleting..."
+          typeToConfirm={deleteTarget.name}
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={({ reason, typed }) => deleteSchool(deleteTarget, reason, typed)}
+        >
+          <p>
+            The school is archived: its batches are cancelled and its school admin can no longer sign in to the portal.
+            Nothing is erased, and the admin's login itself is not deleted.
+          </p>
+        </ConfirmReasonDialog>
+      )}
     </PortalLayout>
   );
 }

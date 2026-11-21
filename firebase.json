@@ -1,0 +1,7 @@
+{
+  "//": "GUARD. This repo must never run `firebase deploy`: Firestore rules, indexes, storage rules and Functions for project censorx-by-ata are deployed ONLY from the CensorX app repo (Censorxtaramsa). The portal backend deploys with scripts/deploy-backend.sh (Cloud Run). This file declares no firestore/storage/functions targets, so `--only firestore|storage|functions` fails, and a plain `firebase deploy` runs the blocker below and stops.",
+  "hosting": {
+    "public": "firebase-deploy-is-blocked-in-this-repo",
+    "predeploy": ["node scripts/block-firebase-deploy.js"]
+  }
+}

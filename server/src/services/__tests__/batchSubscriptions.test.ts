@@ -1076,13 +1076,12 @@ describe("stopping and restarting access by hand", () => {
 
   it("stops a batch's students, keeps other batches, and restores the same codes on restart", async () => {
     const { renewBatch, createBatch, pauseBatch, resumeBatch } = await import("../batchSubscriptionService");
-    const { refreshEntitlement } = await import("../redemptionService");
     const { generateCodesForOrganization } = await import("../codeGenerationService");
 
     // Batch 1 renewed (student-1 active), Batch 2 live with its own class.
     const renewal = await renewBatch("org-1", "sub-old", { ...window2027, idempotencyKey: "idem-p-renew" }, "super-admin");
     const other = await createBatch("org-1", { ...window2027, classes: [{ batchName: "gamma", seatCount: 2 }], idempotencyKey: "idem-p-b2" }, "super-admin");
-    expect((await refreshEntitlement("student-1")).status).toBe("ACTIVE");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get("student-1") ?? {}).status).toBe("ACTIVE");
 
     const paused = await pauseBatch("org-1", renewal.subscriptionId, "Installment 2 overdue", "super-admin");
     expect(paused.studentsAffected).toBe(1);
@@ -1092,7 +1091,7 @@ describe("stopping and restarting access by hand", () => {
     });
     expect(firestoreMock.getStore("userOrganizationEntitlements").get("student-1")?.status).toBe("EXPIRED");
     // The app's own check agrees: no access.
-    expect((await refreshEntitlement("student-1")).status).toBe("EXPIRED");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get("student-1") ?? {}).status).toBe("EXPIRED");
     // Renewing while paused would quietly undo the pause, so it is refused.
     await expect(
       renewBatch("org-1", renewal.subscriptionId, { ...window2027, idempotencyKey: "idem-p-renew-paused" }, "super-admin")
@@ -1114,7 +1113,7 @@ describe("stopping and restarting access by hand", () => {
     const resumed = await resumeBatch("org-1", renewal.subscriptionId, "super-admin");
     expect(resumed).toMatchObject({ resumed: true, ended: false, studentsReactivated: 1 });
     expect(firestoreMock.getStore("organizationSubscriptions").get(renewal.subscriptionId)?.status).toBe("ACTIVE");
-    expect((await refreshEntitlement("student-1")).status).toBe("ACTIVE");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get("student-1") ?? {}).status).toBe("ACTIVE");
     expect(firestoreMock.getStore("organizationActivationCodes").get("code-b")?.status).toBe("UNUSED");
     expect(emailMocks.sendBatchAccessEmail.mock.calls[1][0]).toMatchObject({ paused: false });
 

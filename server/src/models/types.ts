@@ -6,7 +6,11 @@ export type OrganizationStatus = "ACTIVE" | "SUSPENDED" | "EXPIRED" | "ARCHIVED"
 export type PlanDuration = "MONTHLY" | "THREE_MONTHS" | "SIX_MONTHS" | "YEARLY" | "CUSTOM";
 export type SubscriptionStatus = "ACTIVE" | "SUSPENDED" | "EXPIRED" | "RENEWED" | "CANCELLED";
 
-export type LicenseStatus = "UNUSED" | "ACTIVE" | "REVOKED" | "EXPIRED" | "DELETED";
+/**
+ * REMOVED_BY_PARENT is set only by the CensorX app, when a parent deletes their account (it also
+ * clears studentUid and deletes the entitlement). The portal treats it as final, like REVOKED.
+ */
+export type LicenseStatus = "UNUSED" | "ACTIVE" | "REVOKED" | "EXPIRED" | "DELETED" | "REMOVED_BY_PARENT";
 export type ActivationCodeStatus = "UNUSED" | "REDEEMED" | "REVOKED" | "REPLACED" | "EXPIRED" | "DELETED";
 
 export type EnquiryStatus = "NEW" | "CONTACTED" | "CLOSED" | "SPAM";

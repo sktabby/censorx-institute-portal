@@ -114,12 +114,6 @@ vi.mock("../../controllers/authController", () => ({
   clearMustChangePassword: vi.fn(),
 }));
 
-vi.mock("../../controllers/organizationRedemptionController", () => ({
-  redeem: vi.fn(),
-  getEntitlement: vi.fn(),
-  refreshEntitlement: vi.fn(),
-}));
-
 describe("school route access", () => {
   let server: Server | undefined;
 

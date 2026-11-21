@@ -8,12 +8,17 @@ export const publicRateLimiter = rateLimit({
   message: { success: false, error: { code: "RATE_LIMITED", message: "Too many requests. Please try again later." } },
 });
 
-export const redemptionRateLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 10,
+/**
+ * Code generation and replacement: each call can write hundreds of documents, so cap it well
+ * below the general admin limit. Keyed per signed-in portal user, falling back to IP.
+ */
+export const codeGenerationRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { success: false, error: { code: "RATE_LIMITED", message: "Too many attempts. Please try again later." } },
+  keyGenerator: (req) => (req as { firebaseUid?: string }).firebaseUid ?? req.ip ?? "unknown",
+  message: { success: false, error: { code: "RATE_LIMITED", message: "Too many code requests. Please wait a few minutes." } },
 });
 
 export const adminRateLimiter = rateLimit({

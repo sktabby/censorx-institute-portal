@@ -175,7 +175,9 @@ vi.mock("../../repositories/firestoreRepository", () => ({
 vi.mock("../../config/firebaseAdmin", () => ({
   adminAuth: {
     createUser: vi.fn(async () => ({ uid: "school-admin-1" })),
-    deleteUser: vi.fn(),
+    getUserByEmail: vi.fn(async () => {
+      throw Object.assign(new Error("no user"), { code: "auth/user-not-found" });
+    }),
   },
 }));
 

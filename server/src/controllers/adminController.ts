@@ -1,22 +1,20 @@
 import type { Response } from "express";
-import { CODE_STATUS_FIELDS, LICENSE_STATUS_FIELDS, onlyFields } from "../utils/firestoreFields";
 import { buildCreatedCodesWorkbook, readFirstColumn, type CreatedCodesClass } from "../services/codeFilesService";
 import { Collections } from "../config/collections";
 import { collection } from "../repositories/firestoreRepository";
 import {
   getActiveSubscription,
-  getEffectiveActivationCodeStatus,
-  getEffectiveLicenseStatus,
   getEffectiveOrganizationStatus,
   getOrganization,
   getOrganizationSeatUsage,
   isLiveBatch,
   listOrganizationLicenses,
   listOrganizationSubscriptions,
+  subscriptionProvidesCoverage,
   sumLiveSeatLimit,
   withEffectiveSubscriptionStatus,
 } from "../repositories/organizationRepository";
-import { buildSeatUsage, mergeSeatUsage, EMPTY_SEAT_USAGE } from "../utils/seatAccounting";
+import { calculateAvailableSeats } from "../utils/seatAccounting";
 import type { PortalRequest } from "../middleware/requirePortalUser";
 import { ApiError } from "../middleware/errorHandler";
 import { ok } from "../utils/apiResponse";
@@ -30,10 +28,7 @@ import { buildCodesWorkbook, isCodeVaultEnabled } from "../services/codeVaultSer
 import { billPdfFilename, renderBillHtml, renderBillPdf, sendBillForOrganization } from "../services/billService";
 import { writeAuditLog } from "../repositories/auditLogRepository";
 import type {
-  LicenseStatus,
   Organization,
-  OrganizationActivationCode,
-  OrganizationLicense,
   OrganizationSubscription,
 } from "../models/types";
 
@@ -145,12 +140,46 @@ function buildOrganizationRow(
   };
 }
 
+/** Firestore count() aggregation: billed per 1,000 index entries, not per document. */
+async function countOf(query: FirebaseFirestore.Query): Promise<number> {
+  return (await query.count().get()).data().count;
+}
+
+/**
+ * Seat figures for the dashboard without reading every licence. Per school: all licences minus
+ * soft-deleted ones (count queries). Activated = licences stored ACTIVE on a batch period that
+ * still gives coverage. A licence whose OWN end date passed while its period is still covered
+ * (rare: carried over) counts until the nightly sweep marks it EXPIRED.
+ * Every query uses equality filters only, so Firestore's automatic indexes serve it.
+ */
+async function countSeatTotals(orgIds: string[], coveringSubscriptionIds: string[]) {
+  const licenses = collection(Collections.organizationLicenses);
+  const [perOrg, perSubscription] = await Promise.all([
+    Promise.all(
+      orgIds.map(async (organizationId) => {
+        const byOrg = licenses.where("organizationId", "==", organizationId);
+        const [all, deleted] = await Promise.all([countOf(byOrg), countOf(byOrg.where("status", "==", "DELETED"))]);
+        return all - deleted;
+      })
+    ),
+    Promise.all(
+      coveringSubscriptionIds.map((subscriptionId) =>
+        countOf(licenses.where("subscriptionId", "==", subscriptionId).where("status", "==", "ACTIVE"))
+      )
+    ),
+  ]);
+  return {
+    totalSeats: perOrg.reduce((sum, n) => sum + n, 0),
+    activatedSeats: perSubscription.reduce((sum, n) => sum + n, 0),
+  };
+}
+
 export async function getDashboard(_req: PortalRequest, res: Response) {
-  const [orgsSnap, subscriptionsSnap, licensesSnap] = await Promise.all([
+  // One document per school and per batch period: small, bounded by the number of schools.
+  // Licences (one per student) are only counted, never read.
+  const [orgsSnap, subscriptionsSnap] = await Promise.all([
     collection(Collections.organizations).get(),
     collection(Collections.organizationSubscriptions).get(),
-    // Only the fields the seat totals need (status, batch, school, end date).
-    onlyFields(collection(Collections.organizationLicenses), LICENSE_STATUS_FIELDS).get(),
   ]);
   const now = new Date();
   const subscriptionsById = buildEffectiveSubscriptionMap(subscriptionsSnap.docs, now);
@@ -163,29 +192,17 @@ export async function getDashboard(_req: PortalRequest, res: Response) {
     .filter((org) => org.organizationStatus !== "ARCHIVED");
 
   const visibleOrgIds = new Set(orgs.map((org) => org.organizationId));
-  const statusesByOrg = new Map<string, LicenseStatus[]>();
-  licensesSnap.docs.forEach((doc) => {
-    const license = doc.data() as OrganizationLicense;
-    if (!visibleOrgIds.has(license.organizationId)) return;
-    const status = getEffectiveLicenseStatus(license, subscriptionsById.get(license.subscriptionId), now);
-    const bucket = statusesByOrg.get(license.organizationId);
-    if (bucket) bucket.push(status);
-    else statusesByOrg.set(license.organizationId, [status]);
-  });
-
-  // Seat totals are derived from licenses and live batches, not from the stored
-  // purchasedSeats / activatedSeats counters, so expired seats stop being counted.
-  const seatUsage = orgs.reduce(
-    (acc, org) =>
-      mergeSeatUsage(
-        acc,
-        buildSeatUsage({
-          effectiveStatuses: statusesByOrg.get(org.organizationId) ?? [],
-          seatLimit: sumLiveSeatLimit(subscriptionsByOrg.get(org.organizationId) ?? [], now),
-        })
-      ),
-    EMPTY_SEAT_USAGE
-  );
+  const coveringSubscriptionIds = Array.from(subscriptionsById.values())
+    .filter((subscription) => visibleOrgIds.has(subscription.organizationId) && subscriptionProvidesCoverage(subscription, now))
+    .map((subscription) => subscription.subscriptionId);
+  const totals = await countSeatTotals(Array.from(visibleOrgIds), coveringSubscriptionIds);
+  const seatLimit = orgs.reduce((sum, org) => sum + sumLiveSeatLimit(subscriptionsByOrg.get(org.organizationId) ?? [], now), 0);
+  const seatUsage = {
+    totalSeats: totals.totalSeats,
+    activatedSeats: totals.activatedSeats,
+    seatLimit,
+    availableSeats: calculateAvailableSeats(seatLimit, totals.activatedSeats),
+  };
 
   // Live batches that end within the next two weeks, soonest first — the admin's renewal to-do list.
   const orgNameById = new Map(orgs.map((org) => [org.organizationId, org.name]));
@@ -264,44 +281,40 @@ export async function getDashboard(_req: PortalRequest, res: Response) {
   });
 }
 
+/**
+ * Codes still usable (UNUSED or REDEEMED on a period that still gives coverage) for ONE school,
+ * from count queries. Only the schools on the requested page are counted.
+ */
+async function countActiveCodes(subscriptions: OrganizationSubscription[], now: Date) {
+  const codes = collection(Collections.organizationActivationCodes);
+  const counts = await Promise.all(
+    subscriptions
+      .filter((subscription) => subscriptionProvidesCoverage(subscription, now))
+      .flatMap((subscription) =>
+        (["UNUSED", "REDEEMED"] as const).map((status) =>
+          countOf(codes.where("subscriptionId", "==", subscription.subscriptionId).where("status", "==", status))
+        )
+      )
+  );
+  return counts.reduce((sum, n) => sum + n, 0);
+}
+
 export async function listOrganizations(req: PortalRequest, res: Response) {
   const { search = "", status, includeArchived = false, page = 1, pageSize = 10 } = req.query as any;
-  const [orgsSnap, codesSnap, subscriptionsSnap, licensesSnap] = await Promise.all([
+  // Schools and batch periods only (one document each, bounded by the number of schools). Search
+  // needs text matching, which Firestore cannot do, so it runs here; codes are counted per page.
+  const [orgsSnap, subscriptionsSnap] = await Promise.all([
     collection(Collections.organizations).get(),
-    // Only the fields the per-school code counts need.
-    onlyFields(collection(Collections.organizationActivationCodes), CODE_STATUS_FIELDS).get(),
     collection(Collections.organizationSubscriptions).get(),
-    onlyFields(collection(Collections.organizationLicenses), LICENSE_STATUS_FIELDS).get(),
   ]);
   const now = new Date();
   const subscriptionsById = buildEffectiveSubscriptionMap(subscriptionsSnap.docs, now);
   const subscriptionsByOrg = groupSubscriptionsByOrg(subscriptionsById);
-  const licenseById = new Map<string, OrganizationLicense>();
-  licensesSnap.docs.forEach((doc) => licenseById.set(doc.id, doc.data() as OrganizationLicense));
-
-  const activeCodeCounts = new Map<string, number>();
-  codesSnap.docs.forEach((doc) => {
-    const code = doc.data() as OrganizationActivationCode;
-    const status = getEffectiveActivationCodeStatus(
-      code,
-      subscriptionsById.get(code.subscriptionId),
-      licenseById.get(code.licenseId),
-      now
-    );
-    if (status === "UNUSED" || status === "REDEEMED") {
-      activeCodeCounts.set(code.organizationId, (activeCodeCounts.get(code.organizationId) ?? 0) + 1);
-    }
-  });
 
   const needle = String(search).trim().toLowerCase();
   let orgs = orgsSnap.docs.map((d): OrganizationListRow => {
     const org = d.data() as Organization;
-    return buildOrganizationRow(
-      org,
-      subscriptionsByOrg.get(org.organizationId) ?? [],
-      activeCodeCounts.get(org.organizationId) ?? 0,
-      now
-    );
+    return buildOrganizationRow(org, subscriptionsByOrg.get(org.organizationId) ?? [], 0, now);
   });
 
   orgs = orgs.filter((org) => {
@@ -319,8 +332,14 @@ export async function listOrganizations(req: PortalRequest, res: Response) {
 
   const total = orgs.length;
   const start = (Number(page) - 1) * Number(pageSize);
+  const items = await Promise.all(
+    orgs.slice(start, start + Number(pageSize)).map(async (org) => ({
+      ...org,
+      activeCodesRemaining: await countActiveCodes(subscriptionsByOrg.get(org.organizationId) ?? [], now),
+    }))
+  );
   return ok(res, {
-    items: orgs.slice(start, start + Number(pageSize)),
+    items,
     total,
     page: Number(page),
     pageSize: Number(pageSize),
@@ -767,7 +786,7 @@ export async function replaceLicense(req: PortalRequest, res: Response) {
 }
 
 export async function deleteLicense(req: PortalRequest, res: Response) {
-  await codeGenerationService.deleteLicense(req.params.licenseId, req.portalUser!.uid);
+  await codeGenerationService.deleteLicense(req.params.licenseId, req.body.reason, req.portalUser!.uid);
   return ok(res, { deleted: true });
 }
 
@@ -776,13 +795,18 @@ export async function deleteBatch(req: PortalRequest, res: Response) {
     organizationId: req.params.organizationId,
     batchName: req.params.batchName,
     confirmSchoolName: req.body.confirmSchoolName,
+    reason: req.body.reason,
     actorUid: req.portalUser!.uid,
   });
   return ok(res, result);
 }
 
 export async function deleteOrganization(req: PortalRequest, res: Response) {
-  await organizationService.deleteOrganization(req.params.organizationId, req.portalUser!.uid);
+  await organizationService.deleteOrganization(
+    req.params.organizationId,
+    { reason: req.body.reason, confirmSchoolName: req.body.confirmSchoolName },
+    req.portalUser!.uid
+  );
   return ok(res, { archived: true });
 }
 

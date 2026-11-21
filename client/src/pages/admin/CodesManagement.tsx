@@ -4,6 +4,7 @@ import { Download, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { filenameFrom, saveBlob } from "../../types/batches";
 import PortalLayout from "../../layouts/PortalLayout";
 import ReplaceCodeDialog from "../../components/ReplaceCodeDialog";
+import ConfirmReasonDialog from "../../components/ConfirmReasonDialog";
 import PageHeader from "../../components/PageHeader";
 import Select from "../../components/Select";
 import SearchBox from "../../components/SearchBox";
@@ -44,7 +45,8 @@ export default function CodesManagement() {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
-  const [confirmByBatch, setConfirmByBatch] = useState<Record<string, string>>({});
+  const [deleteCodeTarget, setDeleteCodeTarget] = useState<CodeRow | null>(null);
+  const [deleteSheetTarget, setDeleteSheetTarget] = useState<CodeRow | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -110,41 +112,25 @@ export default function CodesManagement() {
     }
   }
 
-  async function deleteLicense(licenseId: string) {
-    if (!window.confirm("This will make this code permanently unavailable.")) return;
-    setBusyId(licenseId);
+  // Soft delete with a reason (stored and audited). The student loses app access.
+  async function deleteLicense(row: CodeRow, reason: string) {
+    await apiClient.post(`/admin/licenses/${row.licenseId}/delete`, { reason });
+    setDeleteCodeTarget(null);
     setError(null);
-    setMessage(null);
-    try {
-      await apiClient.delete(`/admin/licenses/${licenseId}`);
-      setMessage("Code deleted.");
-      await refresh();
-    } catch (err: any) {
-      setError(err?.response?.data?.error?.message ?? "Failed to delete code.");
-    } finally {
-      setBusyId(null);
-    }
+    setMessage("Code deleted. If a student was using it, their app access has ended.");
+    await refresh();
   }
 
-  async function deleteBatch(row: CodeRow) {
+  async function deleteBatch(row: CodeRow, reason: string, confirmSchoolName: string) {
     if (!row.batchName) return;
-    const key = `${row.organizationId}:${row.batchName}`;
-    setBusyId(key);
+    await apiClient.post(
+      `/admin/organizations/${row.organizationId}/codes/batches/${encodeURIComponent(row.batchName)}/delete`,
+      { confirmSchoolName, reason }
+    );
+    setDeleteSheetTarget(null);
     setError(null);
-    setMessage(null);
-    try {
-      await apiClient.post(
-        `/admin/organizations/${row.organizationId}/codes/batches/${encodeURIComponent(row.batchName)}/delete`,
-        { confirmSchoolName: confirmByBatch[key] ?? "" }
-      );
-      setMessage("Code sheet deleted.");
-      setConfirmByBatch((value) => ({ ...value, [key]: "" }));
-      await refresh();
-    } catch (err: any) {
-      setError(err?.response?.data?.error?.message ?? "Failed to delete code sheet.");
-    } finally {
-      setBusyId(null);
-    }
+    setMessage("Code sheet deleted. Students using its codes have lost app access.");
+    await refresh();
   }
 
   const sheets = useMemo(() => {
@@ -164,7 +150,7 @@ export default function CodesManagement() {
           </button>
         )}
         <button
-          onClick={() => deleteLicense(row.licenseId)}
+          onClick={() => setDeleteCodeTarget(row)}
           disabled={busyId === row.licenseId || row.status === "DELETED"}
           className="cx-link-danger"
         >
@@ -298,33 +284,58 @@ export default function CodesManagement() {
       {sheets.length > 0 && (
         <div className="mt-8 space-y-3">
           <h2 className="text-lg font-semibold">Delete Sheet</h2>
-          {sheets.map(([key, row]) => {
-            const confirmText = confirmByBatch[key] ?? "";
-            const canDelete = confirmText === row.schoolName;
-            return (
-              <div key={key} className="glass-card flex flex-col gap-3 p-4 sm:p-6 md:flex-row md:items-end">
-                <div className="min-w-0 flex-1">
-                  <div className="break-words text-sm font-medium">{row.batchName}</div>
-                  <p className="text-xs text-cx-muted">
-                    This will make all codes in this sheet permanently unavailable and invalid. Type the school name to confirm: {row.schoolName}
-                  </p>
-                  <input
-                    value={confirmText}
-                    onChange={(e) => setConfirmByBatch((value) => ({ ...value, [key]: e.target.value }))}
-                    className="mt-2 w-full cx-input"
-                  />
-                </div>
-                <button
-                  onClick={() => deleteBatch(row)}
-                  disabled={!canDelete || busyId === key}
-                  className="cx-btn-danger w-full md:w-auto"
-                >
-                  Delete Sheet
-                </button>
+          {sheets.map(([key, row]) => (
+            <div key={key} className="glass-card flex flex-col gap-3 p-4 sm:p-6 md:flex-row md:items-center">
+              <div className="min-w-0 flex-1">
+                <div className="break-words text-sm font-medium">{row.batchName}</div>
+                <p className="text-xs text-cx-muted">
+                  Makes every code in this sheet unusable. Students using them lose app access.
+                </p>
               </div>
-            );
-          })}
+              <button
+                onClick={() => setDeleteSheetTarget(row)}
+                disabled={busyId === key}
+                className="cx-btn-danger w-full md:w-auto"
+              >
+                Delete Sheet
+              </button>
+            </div>
+          ))}
         </div>
+      )}
+
+      {deleteCodeTarget && (
+        <ConfirmReasonDialog
+          key={deleteCodeTarget.licenseId}
+          title="Delete this code?"
+          confirmLabel="Delete code"
+          busyLabel="Deleting..."
+          onClose={() => setDeleteCodeTarget(null)}
+          onConfirm={({ reason }) => deleteLicense(deleteCodeTarget, reason)}
+        >
+          <p>
+            Code <span className="font-mono font-medium text-cx-heading">{deleteCodeTarget.maskedCode}</span> of{" "}
+            {deleteCodeTarget.schoolName} will stop working. If a student has used it, they lose app access at the
+            app's next check. Nothing is erased: the record stays as Deleted.
+          </p>
+        </ConfirmReasonDialog>
+      )}
+
+      {deleteSheetTarget && (
+        <ConfirmReasonDialog
+          key={`${deleteSheetTarget.organizationId}:${deleteSheetTarget.batchName}`}
+          title="Delete this code sheet?"
+          confirmLabel="Delete sheet"
+          busyLabel="Deleting..."
+          typeToConfirm={deleteSheetTarget.schoolName}
+          onClose={() => setDeleteSheetTarget(null)}
+          onConfirm={({ reason, typed }) => deleteBatch(deleteSheetTarget, reason, typed)}
+        >
+          <p>
+            Every code in sheet <span className="font-medium text-cx-heading">{deleteSheetTarget.batchName}</span> will
+            stop working, and students using them lose app access. Nothing is erased: the records stay as Deleted.
+          </p>
+        </ConfirmReasonDialog>
       )}
 
       {replaceTarget && (

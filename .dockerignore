@@ -1,0 +1,21 @@
+# Keep secrets and local state out of the image (and out of the build context).
+**/.env
+**/.env.*
+!**/.env.example
+*firebase-adminsdk*.json
+service-account*.json
+**/*.pem
+**/*.key
+.git
+.claude
+**/node_modules
+**/dist
+**/coverage
+**/*.log
+**/*.tsbuildinfo
+help.txt
+commands
+docs
+client/src
+client/public
+client/dist

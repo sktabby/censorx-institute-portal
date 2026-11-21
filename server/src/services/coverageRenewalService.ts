@@ -2,6 +2,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import { Collections } from "../config/collections";
 import { db, serverTimestamp } from "../repositories/firestoreRepository";
 import { getEffectiveLicenseStatus } from "../repositories/organizationRepository";
+import { updateEntitlements, type EntitlementChange } from "./entitlementSync";
 import type {
   ActivationCodeStatus,
   LicenseStatus,
@@ -16,7 +17,7 @@ const MAX_WRITES_PER_BATCH = 450;
 const OFFLINE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Statuses an admin action put a license into — never revived by a renewal. */
-const TERMINAL_LICENSE_STATUSES = new Set<LicenseStatus>(["REVOKED", "DELETED"]);
+const TERMINAL_LICENSE_STATUSES = new Set<LicenseStatus>(["REVOKED", "DELETED", "REMOVED_BY_PARENT"]);
 const TERMINAL_CODE_STATUSES = new Set<ActivationCodeStatus>(["REVOKED", "REPLACED", "DELETED"]);
 
 export interface RestoreCoverageInput {
@@ -126,6 +127,7 @@ export async function carryOverStrandedLicenses(input: {
   });
 
   const writer = createBatchWriter();
+  const entitlementChanges: EntitlementChange[] = [];
 
   for (const licenseDoc of licensesSnap.docs) {
     const license = licenseDoc.data() as OrganizationLicense;
@@ -146,18 +148,17 @@ export async function carryOverStrandedLicenses(input: {
     }
 
     if (license.status === "ACTIVE" && license.studentUid) {
-      writer.add((batch) =>
-        batch.set(
-          db.collection(Collections.userOrganizationEntitlements).doc(license.studentUid!),
-          { subscriptionId: input.toSubscriptionId, serverCheckedAt: now, updatedAt: now },
-          { merge: true }
-        )
-      );
-      result.entitlementsCarried++;
+      entitlementChanges.push({
+        studentUid: license.studentUid,
+        licenseIds: [license.licenseId],
+        patch: { subscriptionId: input.toSubscriptionId },
+      });
     }
   }
 
   await writer.commit();
+  // After the licences: the app's entitlement then points at the period its licence is on.
+  result.entitlementsCarried = (await updateEntitlements(entitlementChanges, now)).updated;
   return result;
 }
 
@@ -193,6 +194,7 @@ export async function restoreCoverage(input: RestoreCoverageInput): Promise<Rest
   const batchFilter = input.batchNames?.length ? new Set(input.batchNames) : null;
   const subscriptionFilter = input.subscriptionIds?.length ? new Set(input.subscriptionIds) : null;
   const writer = createBatchWriter();
+  const entitlementChanges: EntitlementChange[] = [];
   const now = Timestamp.now();
 
   const result: RestoreCoverageResult = {
@@ -250,21 +252,16 @@ export async function restoreCoverage(input: RestoreCoverageInput): Promise<Rest
       if (effectiveStatus !== "ACTIVE") result.studentsReactivated++;
 
       if (license.studentUid) {
-        writer.add((batch) =>
-          batch.set(
-            db.collection(Collections.userOrganizationEntitlements).doc(license.studentUid!),
-            {
-              status: "ACTIVE",
-              subscriptionId: input.targetSubscriptionId,
-              expiresAt: input.expiresAt,
-              serverCheckedAt: now,
-              offlineValidUntil: Timestamp.fromMillis(now.toMillis() + OFFLINE_GRACE_MS),
-              updatedAt: now,
-            },
-            { merge: true }
-          )
-        );
-        result.entitlementsRestored++;
+        entitlementChanges.push({
+          studentUid: license.studentUid,
+          licenseIds: [license.licenseId],
+          patch: {
+            status: "ACTIVE",
+            subscriptionId: input.targetSubscriptionId,
+            expiresAt: input.expiresAt,
+            offlineValidUntil: Timestamp.fromMillis(now.toMillis() + OFFLINE_GRACE_MS),
+          },
+        });
       }
     }
 
@@ -283,6 +280,9 @@ export async function restoreCoverage(input: RestoreCoverageInput): Promise<Rest
   }
 
   await writer.commit();
+  // After the licences, in transactions: only entitlements that exist (the app created them at
+  // redeem) and still point at the licence being restored are updated.
+  result.entitlementsRestored = (await updateEntitlements(entitlementChanges, now)).updated;
 
   result.batchNames = Array.from(touchedBatches).sort();
   return result;

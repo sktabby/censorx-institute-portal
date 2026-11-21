@@ -92,19 +92,59 @@ const envSchema = z
       .default("true")
       .transform((v) => v === "true"),
     BATCH_REMINDER_DAYS: z.coerce.number().int().min(1).max(60).default(3),
+
+    /**
+     * Cloud Run sets K_SERVICE. There the Admin SDK uses the service's own service account
+     * (Application Default Credentials), so no key file or private key is needed or wanted.
+     */
+    K_SERVICE: optionalString,
+
+    /**
+     * POST /api/v1/internal/expiry-sweep accepts only a Google-signed OIDC token whose
+     * audience is SWEEP_OIDC_AUDIENCE and whose email is SWEEP_INVOKER_SERVICE_ACCOUNT
+     * (the Cloud Scheduler job's service account). Both unset = the endpoint is off (404).
+     */
+    SWEEP_OIDC_AUDIENCE: optionalString,
+    SWEEP_INVOKER_SERVICE_ACCOUNT: optionalEmail,
   })
   .superRefine((val, ctx) => {
     const hasServiceAccountFile = !!val.GOOGLE_APPLICATION_CREDENTIALS;
     const hasDiscreteCreds =
       !!val.FIREBASE_PROJECT_ID && !!val.FIREBASE_CLIENT_EMAIL && !!val.FIREBASE_PRIVATE_KEY;
+    const onCloudRun = !!val.K_SERVICE && !!val.FIREBASE_PROJECT_ID;
 
-    if (!hasServiceAccountFile && !hasDiscreteCreds) {
+    if (!hasServiceAccountFile && !hasDiscreteCreds && !onCloudRun) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message:
-          "Provide either GOOGLE_APPLICATION_CREDENTIALS (local dev) or " +
-          "FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY (production).",
+          "Provide GOOGLE_APPLICATION_CREDENTIALS (local dev), or FIREBASE_PROJECT_ID on Cloud Run " +
+          "(uses the service's own service account), or FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY.",
       });
+    }
+
+    if (!!val.SWEEP_OIDC_AUDIENCE !== !!val.SWEEP_INVOKER_SERVICE_ACCOUNT) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Set both SWEEP_OIDC_AUDIENCE and SWEEP_INVOKER_SERVICE_ACCOUNT, or neither.",
+      });
+    }
+
+    if (val.NODE_ENV === "production" && val.ORG_CODE_PEPPER.startsWith("local-test-pepper")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "ORG_CODE_PEPPER is the local test pepper. In production it must come from Secret Manager.",
+      });
+    }
+
+    if (val.NODE_ENV === "production") {
+      const origins = val.CLIENT_ORIGINS.split(",").map((o) => o.trim());
+      const bad = origins.filter((o) => o === "*" || !/^https:\/\/[a-z0-9.-]+$/i.test(o));
+      if (bad.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `In production CLIENT_ORIGINS must list exact https:// origins only (no "*", no paths). Rejected: ${bad.join(", ")}`,
+        });
+      }
     }
   });
 
@@ -112,7 +152,8 @@ const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
   // eslint-disable-next-line no-console
-  console.error("Invalid environment configuration:", parsed.error.flatten().fieldErrors);
+  const flat = parsed.error.flatten();
+  console.error("Invalid environment configuration:", flat.fieldErrors, flat.formErrors);
   process.exit(1);
 }
 

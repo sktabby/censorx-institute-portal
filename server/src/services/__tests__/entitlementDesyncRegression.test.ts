@@ -251,7 +251,6 @@ describe("entitlement desync regression (2026-08-04 incident)", () => {
   it("adding a new batch must not break existing valid licences' entitlements", async () => {
     const { createBatch, renewBatch } = await import("../batchSubscriptionService");
     const { runExpirySweep } = await import("../expirySweepService");
-    const { refreshEntitlement } = await import("../redemptionService");
 
     // 1. Renew (early) the batch the student is actually in.
     const first = await renewBatch(
@@ -265,7 +264,7 @@ describe("entitlement desync regression (2026-08-04 incident)", () => {
       },
       "super-admin"
     );
-    expect((await refreshEntitlement(STUDENT)).status).toBe("ACTIVE");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get(STUDENT) ?? {}).status).toBe("ACTIVE");
 
     // 2. The former trigger: a seat-only addition for new students. It is now its own
     //    batch and must not touch the subscription the licence sits on.
@@ -289,7 +288,7 @@ describe("entitlement desync regression (2026-08-04 incident)", () => {
     expect(firestoreMock.getStore("organizationSubscriptions").get(first.subscriptionId)?.status).toBe("ACTIVE");
 
     // Defect A: access survives the supersede.
-    expect((await refreshEntitlement(STUDENT)).status).toBe("ACTIVE");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get(STUDENT) ?? {}).status).toBe("ACTIVE");
 
     // 3. The overnight sweep, which expires the student's stale sibling licence.
     const sweep = await runExpirySweep({ now: NOW });
@@ -300,7 +299,7 @@ describe("entitlement desync regression (2026-08-04 incident)", () => {
     expect(firestoreMock.getStore("userOrganizationEntitlements").get(STUDENT)?.status).toBe("ACTIVE");
 
     // 4. The symptom that was actually reported: the morning after.
-    expect((await refreshEntitlement(STUDENT)).status).toBe("ACTIVE");
+    expect((firestoreMock.getStore("userOrganizationEntitlements").get(STUDENT) ?? {}).status).toBe("ACTIVE");
     expect(firestoreMock.getStore("organizationLicenses").get("lic-live")?.status).toBe("ACTIVE");
   });
 
