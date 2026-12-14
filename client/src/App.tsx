@@ -12,6 +12,7 @@ import SchoolHistory from "./pages/admin/SchoolHistory";
 import CodesManagement from "./pages/admin/CodesManagement";
 import CreateCodes from "./pages/admin/CreateCodes";
 import RenewSchool from "./pages/admin/RenewSchool";
+import Quotation from "./pages/admin/Quotation";
 import AdminAccount from "./pages/admin/Account";
 import AdminGuide from "./pages/admin/Guide";
 
@@ -45,6 +46,7 @@ export default function App() {
         <Route path="/admin/codes" element={<CodesManagement />} />
         <Route path="/admin/codes/create" element={<CreateCodes />} />
         <Route path="/admin/subscriptions" element={<RenewSchool />} />
+        <Route path="/admin/quotation" element={<Quotation />} />
         <Route path="/admin/account" element={<AdminAccount />} />
         <Route path="/admin/guide" element={<AdminGuide />} />
       </Route>

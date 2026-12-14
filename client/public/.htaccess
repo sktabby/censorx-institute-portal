@@ -18,6 +18,12 @@ Options -Indexes
   Header always set X-Frame-Options "DENY"
   Header always set Referrer-Policy "strict-origin-when-cross-origin"
   Header always set Strict-Transport-Security "max-age=31536000"
+  # Security audit 2026-12-01 (AUD-06).
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+  # Content-Security-Policy in REPORT-ONLY mode first: the browser only lists what it WOULD
+  # block (DevTools console), nothing is blocked. After a day of normal use with no
+  # "Content-Security-Policy" warnings, rename the header to Content-Security-Policy.
+  Header always set Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self' https://apis.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://*.googleapis.com https://*.cloudfunctions.net https://*.a.run.app https://*.censorx.in https://*.firebaseapp.com; frame-src https://censorx-by-ata.firebaseapp.com https://accounts.google.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
   # index.html must never be cached, or schools keep running an old build after an update.
   <FilesMatch "^index\.html$">
     Header set Cache-Control "no-cache, no-store, must-revalidate"

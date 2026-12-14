@@ -7,6 +7,7 @@ import {
   CalendarClock,
   FileDown,
   FilePlus,
+  FileText,
   HelpCircle,
   KeyRound,
   LayoutDashboard,
@@ -46,6 +47,7 @@ const NAV_ICONS: Record<string, LucideIcon> = {
   "/admin/codes": KeyRound,
   "/admin/codes/create": Ticket,
   "/admin/subscriptions": FilePlus,
+  "/admin/quotation": FileText,
   "/admin/account": UserCircle,
   "/admin/guide": BookOpen,
 };
